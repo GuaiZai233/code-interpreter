@@ -33,7 +33,7 @@ from gateway.utils.http_exceptions import (
 )
 
 from .base import ModelBase
-from .exceptions import WorkerPoolShuttingDownError, WorkerProvisionError
+from .exceptions import PublicNetworkDeniedError, WorkerPoolShuttingDownError, WorkerProvisionError
 from .field_types import Str128, Str256
 from .shell import ShellExecRequest, ShellExecResponse
 from .files import (
@@ -337,6 +337,8 @@ class WorkerPool:
     _workers: ClassVar[dict[str, Worker]] = {}
     _user_to_worker_map: ClassVar[dict[UUID, str]] = {}
     _idle_worker_ids: ClassVar[set[str]] = set()
+    _public_denied_profiles: ClassVar[set[str]] = set()
+    """Profiles whose sessions may not be created with network_mode=public (checked under _state_lock)."""
     _state_lock: ClassVar[asyncio.Lock | None] = None
     _creation_semaphore: ClassVar[asyncio.Semaphore | None] = None
     _file_op_semaphore: ClassVar[asyncio.Semaphore | None] = None
@@ -403,6 +405,7 @@ class WorkerPool:
         cls._workers = {}
         cls._user_to_worker_map = {}
         cls._idle_worker_ids = set()
+        cls._public_denied_profiles = set()
         cls._state_lock = asyncio.Lock()
         cls._creation_semaphore = asyncio.Semaphore(cls.MAX_TOTAL_WORKERS)
         cls._file_op_semaphore = asyncio.Semaphore(cls.MAX_TOTAL_WORKERS * 3)
@@ -795,6 +798,8 @@ class WorkerPool:
 
         allowed_hosts = allowed_hosts or []
         custom_env = custom_env or {}
+        if network_mode == "public" and profile in cls._public_denied_profiles:
+            raise PublicNetworkDeniedError(profile)
         req_cpu = cpu_limit if (cpu_limit and cpu_limit > 0) else cls.WORKER_CPU
         req_mem = memory_limit_mb if (memory_limit_mb and memory_limit_mb > 0) else cls.WORKER_RAM_MB
 
@@ -896,6 +901,9 @@ class WorkerPool:
                 custom_env=custom_env,
             )
             async with cls._state_lock:
+                if network_mode == "public" and profile in cls._public_denied_profiles:
+                    # Revoked while this worker was being created: never let it commit.
+                    raise PublicNetworkDeniedError(profile)
                 cls._workers[worker.container_id] = worker
                 worker.bind_to_user(
                     user_uuid,
@@ -909,11 +917,46 @@ class WorkerPool:
                 cls._user_to_worker_map[user_uuid] = worker.container_id
             l.info(f"Assigned newly provisioned worker {worker.container_name} (profile={profile}, net={network_mode}) to user {user_uuid}")
             return worker
+        except PublicNetworkDeniedError:
+            if worker is not None:
+                await cls._destroy_worker(worker)
+            raise
         except Exception as e:
             l.error(f"Failed to create session worker for user {user_uuid}: {e}")
             if worker is not None:
                 await cls._destroy_worker(worker)
             raise WorkerProvisionError("Could not provision a new worker environment for session.") from e
+
+    @classmethod
+    async def set_public_network_policy(cls, profile: str, allowed: bool) -> int:
+        """
+        Allows or revokes public network access for sessions of one profile.
+
+        Revoking is atomic with respect to session provisioning: the profile is marked
+        denied and every live public worker of that profile is unbound under the state
+        lock, and a public worker still being created is rejected when it tries to
+        commit. Returns the number of workers destroyed.
+        """
+        victims: list[Worker] = []
+        async with cls._state_lock:
+            if allowed:
+                cls._public_denied_profiles.discard(profile)
+            else:
+                cls._public_denied_profiles.add(profile)
+                for container_id, worker in list(cls._workers.items()):
+                    if worker.profile == profile and worker.network_mode == "public":
+                        cls._workers.pop(container_id, None)
+                        cls._idle_worker_ids.discard(container_id)
+                        if worker.user_uuid:
+                            cls._user_to_worker_map.pop(worker.user_uuid, None)
+                        victims.append(worker)
+
+        for worker in victims:
+            l.info(f"Revoking public network: destroying worker {worker.container_name}")
+            await cls._destroy_worker(worker)
+        if victims:
+            cls._create_background_task(cls._replenish_idle_pool(), "replenish_idle_pool")
+        return len(victims)
 
     @classmethod
     async def release_worker_by_user(cls, user_uuid: UUID) -> None:

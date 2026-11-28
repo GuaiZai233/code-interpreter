@@ -13,10 +13,15 @@ from starlette.status import HTTP_201_CREATED
 from gateway.fastapis.tagged_api_router import TaggedAPIRouter
 from gateway.models.sessions import SessionInitRequest, SessionInitResponse
 from gateway.models.worker import WorkerPool
-from gateway.models.exceptions import WorkerPoolShuttingDownError, WorkerProvisionError
+from gateway.models.exceptions import (
+    PublicNetworkDeniedError,
+    WorkerPoolShuttingDownError,
+    WorkerProvisionError,
+)
 from gateway.utils.aiohttp_client_session_mixin import AioHttpClientSessionClassVarMixin
 from gateway.utils.http_exceptions import (
     raise_bad_request,
+    raise_forbidden,
     raise_gateway_timeout,
     raise_not_found,
     raise_service_unavailable,
@@ -78,6 +83,8 @@ async def init_session(request: SessionInitRequest) -> SessionInitResponse:
             memory_limit_mb=request.memory_limit_mb,
             custom_env=request.env,
         )
+    except PublicNetworkDeniedError as e:
+        raise_forbidden(e.message)
     except WorkerPoolShuttingDownError as e:
         raise_service_unavailable(e.message)
     except WorkerProvisionError as e:
