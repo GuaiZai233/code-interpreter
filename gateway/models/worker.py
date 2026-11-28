@@ -90,6 +90,7 @@ class Worker(ModelBase, AioHttpClientSessionClassVarMixin):
     user_uuid: UUID | None = None
     profile: str = "minimal"
     network_mode: str = "isolated"
+    owner: str | None = None
     allowed_hosts: list[str] = Field(default_factory=list)
     runtime_callback_url: str | None = None
     target_callback_url: str | None = None
@@ -337,8 +338,11 @@ class WorkerPool:
     _workers: ClassVar[dict[str, Worker]] = {}
     _user_to_worker_map: ClassVar[dict[UUID, str]] = {}
     _idle_worker_ids: ClassVar[set[str]] = set()
-    _public_denied_profiles: ClassVar[set[str]] = set()
-    """Profiles whose sessions may not be created with network_mode=public (checked under _state_lock)."""
+    _public_policy: ClassVar[dict[str, bool]] = {}
+    """(owner, profile) -> public networking explicitly allowed. Owned sessions may only be created
+    with network_mode=public while this is True; absent means denied. Guarded by _state_lock and
+    persisted to NETWORK_POLICY_FILE so a gateway restart cannot widen access."""
+    NETWORK_POLICY_FILE: ClassVar[str] = "/virtual_disks/network_policy.json"
     _state_lock: ClassVar[asyncio.Lock | None] = None
     _creation_semaphore: ClassVar[asyncio.Semaphore | None] = None
     _file_op_semaphore: ClassVar[asyncio.Semaphore | None] = None
@@ -405,7 +409,7 @@ class WorkerPool:
         cls._workers = {}
         cls._user_to_worker_map = {}
         cls._idle_worker_ids = set()
-        cls._public_denied_profiles = set()
+        cls._public_policy = cls._load_network_policy()
         cls._state_lock = asyncio.Lock()
         cls._creation_semaphore = asyncio.Semaphore(cls.MAX_TOTAL_WORKERS)
         cls._file_op_semaphore = asyncio.Semaphore(cls.MAX_TOTAL_WORKERS * 3)
@@ -784,6 +788,7 @@ class WorkerPool:
         user_uuid: UUID,
         profile: str = "minimal",
         network_mode: str = "isolated",
+        owner: str | None = None,
         allowed_hosts: list[str] | None = None,
         runtime_callback_url: str | None = None,
         cpu_limit: float | None = None,
@@ -798,8 +803,8 @@ class WorkerPool:
 
         allowed_hosts = allowed_hosts or []
         custom_env = custom_env or {}
-        if network_mode == "public" and profile in cls._public_denied_profiles:
-            raise PublicNetworkDeniedError(profile)
+        if network_mode == "public" and not cls._public_allowed(profile, owner):
+            raise PublicNetworkDeniedError(profile, owner)
         req_cpu = cpu_limit if (cpu_limit and cpu_limit > 0) else cls.WORKER_CPU
         req_mem = memory_limit_mb if (memory_limit_mb and memory_limit_mb > 0) else cls.WORKER_RAM_MB
 
@@ -901,9 +906,10 @@ class WorkerPool:
                 custom_env=custom_env,
             )
             async with cls._state_lock:
-                if network_mode == "public" and profile in cls._public_denied_profiles:
+                if network_mode == "public" and not cls._public_allowed(profile, owner):
                     # Revoked while this worker was being created: never let it commit.
-                    raise PublicNetworkDeniedError(profile)
+                    raise PublicNetworkDeniedError(profile, owner)
+                worker.owner = owner
                 cls._workers[worker.container_id] = worker
                 worker.bind_to_user(
                     user_uuid,
@@ -927,24 +933,68 @@ class WorkerPool:
                 await cls._destroy_worker(worker)
             raise WorkerProvisionError("Could not provision a new worker environment for session.") from e
 
-    @classmethod
-    async def set_public_network_policy(cls, profile: str, allowed: bool) -> int:
-        """
-        Allows or revokes public network access for sessions of one profile.
+    @staticmethod
+    def _policy_key(owner: str, profile: str) -> str:
+        return f"{owner}\x00{profile}"
 
-        Revoking is atomic with respect to session provisioning: the profile is marked
-        denied and every live public worker of that profile is unbound under the state
-        lock, and a public worker still being created is rejected when it tries to
-        commit. Returns the number of workers destroyed.
+    @classmethod
+    def _load_network_policy(cls) -> dict[str, bool]:
+        """Loads the persisted policy. A missing file means nothing is allowed; an unreadable one fails closed."""
+        import json
+        try:
+            with open(cls.NETWORK_POLICY_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            return {str(k): bool(v) for k, v in data.items()}
+        except FileNotFoundError:
+            return {}
+        except Exception as e:
+            l.error(f"Could not read network policy file {cls.NETWORK_POLICY_FILE}: {e}; denying all public access")
+            return {}
+
+    @classmethod
+    def _persist_network_policy(cls) -> None:
+        import json
+        import os
+        tmp = f"{cls.NETWORK_POLICY_FILE}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cls._public_policy, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, cls.NETWORK_POLICY_FILE)
+
+    @classmethod
+    async def get_public_network_policy(cls, profile: str, owner: str) -> bool:
+        async with cls._state_lock:
+            return cls._public_policy.get(cls._policy_key(owner, profile), False)
+
+    @classmethod
+    def _public_allowed(cls, profile: str, owner: str | None) -> bool:
+        """Unowned sessions are not governed by the policy. Caller holds _state_lock or accepts a racy early check."""
+        return not owner or cls._public_policy.get(cls._policy_key(owner, profile), False)
+
+    @classmethod
+    async def set_public_network_policy(cls, profile: str, owner: str, allowed: bool) -> int:
+        """
+        Allows or revokes public network access for the sessions of one (owner, profile).
+
+        The decision is persisted before it takes effect. Revoking is atomic with respect to
+        session provisioning: the policy flips and every live public worker of that owner and
+        profile is unbound under the state lock, and a public worker still being created is
+        rejected when it tries to commit. Other owners and profiles are untouched. Returns the
+        number of workers destroyed.
         """
         victims: list[Worker] = []
         async with cls._state_lock:
-            if allowed:
-                cls._public_denied_profiles.discard(profile)
-            else:
-                cls._public_denied_profiles.add(profile)
+            previous = dict(cls._public_policy)
+            cls._public_policy[cls._policy_key(owner, profile)] = allowed
+            try:
+                cls._persist_network_policy()
+            except Exception:
+                cls._public_policy = previous
+                raise
+            if not allowed:
                 for container_id, worker in list(cls._workers.items()):
-                    if worker.profile == profile and worker.network_mode == "public":
+                    if worker.profile == profile and worker.owner == owner and worker.network_mode == "public":
                         cls._workers.pop(container_id, None)
                         cls._idle_worker_ids.discard(container_id)
                         if worker.user_uuid:

@@ -20,8 +20,11 @@ class WorkerPoolShuttingDownError(WorkerPoolError):
 
 class PublicNetworkDeniedError(WorkerPoolError):
     """Raised when a public-network session is requested while public access is revoked."""
-    def __init__(self, profile: str):
-        self.message = f"Public network access is revoked for profile '{profile}'"
+    def __init__(self, profile: str, owner: str | None = None):
+        self.message = (
+            f"Public network access is not allowed for profile '{profile}' and owner '{owner}'"
+            if owner else f"Public network access is not allowed for profile '{profile}'"
+        )
         super().__init__(self.message)
 
 

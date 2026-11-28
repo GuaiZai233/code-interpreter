@@ -77,6 +77,7 @@ async def init_session(request: SessionInitRequest) -> SessionInitResponse:
             user_uuid=request.user_uuid,
             profile=profile,
             network_mode=network,
+            owner=request.owner,
             allowed_hosts=allowed_hosts,
             runtime_callback_url=request.runtime_callback_url,
             cpu_limit=request.cpu_limit,
