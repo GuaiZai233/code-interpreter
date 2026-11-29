@@ -21,6 +21,9 @@ class SessionInitRequest(ModelBase):
     user_uuid: UUID
     profile: str | None = None
     network: str | None = None
+    owner: str | None = None
+    """Ownership domain of the session. Public networking of owned sessions is governed by
+    the persisted /network-policy of (profile, owner) and is denied unless explicitly allowed."""
     allowed_hosts: list[str] = Field(default_factory=list)
     network_rules: list[NetworkAllowRule] = Field(default_factory=list)
     memory_limit_mb: int | None = None
