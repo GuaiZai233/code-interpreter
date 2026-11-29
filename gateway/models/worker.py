@@ -844,6 +844,7 @@ class WorkerPool:
                     if (
                         existing_worker.profile == profile
                         and existing_worker.network_mode == network_mode
+                        and existing_worker.owner == owner
                         and callback_matched
                         and sorted(existing_worker.allowed_hosts or []) == sorted(allowed_hosts or [])
                         and env_matched

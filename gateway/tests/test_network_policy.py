@@ -195,3 +195,54 @@ def test_sessions_route_returns_403_and_passes_owner():
         )
     assert resp.status_code == 403
     assert create.call_args.kwargs["owner"] == OWNER
+
+
+def reusable_worker(container_id, owner):
+    user = uuid.uuid4()
+    worker = SimpleNamespace(
+        container_id=container_id, container_name=f"code-worker-{container_id}", profile="minimal",
+        network_mode="public", owner=owner, user_uuid=user, allowed_hosts=[], custom_env={},
+        cpu_limit=None, memory_limit_mb=None, target_callback_url=None, runtime_callback_url=None,
+        touch=lambda: None,
+    )
+    WorkerPool._workers[container_id] = worker
+    WorkerPool._user_to_worker_map[user] = container_id
+    return user, worker
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("previous_owner", [None, "tenant-a"])
+async def test_worker_of_another_owner_is_never_reused(pool, previous_owner):
+    """Reusing it would leave worker.owner stale and let a later revoke miss it."""
+    user, old = reusable_worker("old", previous_owner)
+    await WorkerPool.set_public_network_policy("minimal", "tenant-b", True)
+    pool.destroyed.clear()
+
+    def bind(*args, **kwargs):
+        return None
+
+    fresh = fake_worker("fresh", "public")
+    fresh.bind_to_user = bind
+    with patch.object(WorkerPool, "_create_worker", AsyncMock(return_value=fresh)):
+        worker = await WorkerPool.create_session_for_user(user, profile="minimal", network_mode="public", owner="tenant-b")
+
+    assert worker is fresh and worker.owner == "tenant-b"
+    assert pool.destroyed == ["old"], "the worker of the other owner must be destroyed, not reused"
+    assert "old" not in WorkerPool._workers
+
+    # Revoking tenant-b now destroys the worker created for it.
+    pool.destroyed.clear()
+    assert await WorkerPool.set_public_network_policy("minimal", "tenant-b", False) == 1
+    assert pool.destroyed == ["fresh"]
+    assert not [w for w in WorkerPool._workers.values() if w.network_mode == "public" and w.owner == "tenant-b"]
+
+
+@pytest.mark.asyncio
+async def test_worker_of_the_same_owner_is_still_reused(pool):
+    user, existing = reusable_worker("same", "tenant-b")
+    await WorkerPool.set_public_network_policy("minimal", "tenant-b", True)
+    create = AsyncMock()
+    with patch.object(WorkerPool, "_create_worker", create):
+        worker = await WorkerPool.create_session_for_user(user, profile="minimal", network_mode="public", owner="tenant-b")
+    assert worker is existing
+    create.assert_not_called()
