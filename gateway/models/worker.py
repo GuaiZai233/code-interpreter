@@ -11,7 +11,8 @@ import os as sync_os
 import socket
 import time
 import uuid as uuid_mod
-from collections.abc import Coroutine
+from collections.abc import AsyncIterator, Coroutine
+from contextlib import asynccontextmanager
 from enum import StrEnum
 from typing import Any, ClassVar
 from uuid import UUID
@@ -99,6 +100,8 @@ class Worker(ModelBase, AioHttpClientSessionClassVarMixin):
     memory_limit_mb: int | None = None
     last_active_timestamp: float = Field(default_factory=time.time)
     _destroyed: bool = PrivateAttr(default=False)
+    _destroy_lock: asyncio.Lock = PrivateAttr(default_factory=asyncio.Lock)
+    _active_operations: int = PrivateAttr(default=0)
 
     model_config = {'arbitrary_types_allowed': True}
 
@@ -130,29 +133,23 @@ class Worker(ModelBase, AioHttpClientSessionClassVarMixin):
         l.error(f"Worker {self.container_name} failed health check after {timeout}s.")
         return False
 
-    async def destroy(self, docker: Docker) -> None:
-        """
-        Destroys this worker container and its resources.
+    async def destroy(self, docker: Docker) -> bool:
+        """Return True only to the caller that completed destruction."""
+        async with self._destroy_lock:
+            if self._destroyed:
+                return False
+            l.warning(f"Destroying worker: {self.container_name}")
+            try:
+                container = docker.containers.container(self.container_id)
+                await container.delete(force=True)
+            except DockerError as e:
+                if e.status != 404:
+                    raise
 
-        Delegates disk cleanup to vdisk.destroy() (single source of truth).
-        Order: unmount → delete container → detach loop → remove disk file.
-        Idempotent: safe against concurrent or multiple destroy invocations.
-        """
-        if self._destroyed:
-            return
-        self._destroyed = True
-        l.warning(f"Destroying worker: {self.container_name}")
-
-        # 1. Destroy virtual disk (unmount + detach loop + remove file)
-        await self.vdisk.destroy()
-
-        # 2. Delete container
-        try:
-            container = docker.containers.container(self.container_id)
-            await container.delete(force=True)
-        except DockerError as e:
-            if e.status != 404:
-                l.error(f"Error deleting container {self.container_name}: {e}")
+            # An unconfirmed deletion can leave a live container using this disk.
+            await self.vdisk.destroy()
+            self._destroyed = True
+            return True
 
     def bind_to_user(
         self,
@@ -187,6 +184,22 @@ class Worker(ModelBase, AioHttpClientSessionClassVarMixin):
         """Checks if this worker has been idle too long."""
         return time.time() - self.last_active_timestamp > timeout
 
+    @asynccontextmanager
+    async def _operation(self) -> AsyncIterator[None]:
+        """Reserve this worker against idle recycling, not explicit release or revocation."""
+        async with WorkerPool._state_lock:
+            if WorkerPool.get_worker_by_id(self.container_id) is not self:
+                raise_service_unavailable("Worker has already been released")
+            self._active_operations += 1
+            self.touch()
+        try:
+            yield
+        finally:
+            # No await: cancellation cannot interrupt the last operation's idle reset.
+            self._active_operations -= 1
+            if not self._active_operations:
+                self.touch()
+
     def _get_sandbox_fs(self) -> SandboxFileSystem:
         """Create a SandboxFileSystem instance for file operations."""
         if not self.mount_point:
@@ -199,9 +212,7 @@ class Worker(ModelBase, AioHttpClientSessionClassVarMixin):
     async def execute(self, code: str, timeout: float) -> WorkerExecuteResult:
         """Executes code in this worker and returns the result."""
         l.debug(f"Executing code on worker {self.container_name}")
-        self.touch()
-
-        async with self.http_session.post(
+        async with self._operation(), self.http_session.post(
             f"{self.internal_url}/api/v1/kernel/execute",
             json={"code": code},
             timeout=aiohttp.ClientTimeout(total=timeout),
@@ -231,8 +242,8 @@ class Worker(ModelBase, AioHttpClientSessionClassVarMixin):
         Delegates to SandboxFileSystem for actual file operations.
         """
         l.debug(f"Uploading {len(files)} file(s) to worker {self.container_name}")
-        self.touch()
-        return await self._get_sandbox_fs().upload_files(files, max_size_bytes)
+        async with self._operation():
+            return await self._get_sandbox_fs().upload_files(files, max_size_bytes)
 
     async def export_files(self, files: list[FileExportItem]) -> list[FileExportResultItem]:
         """
@@ -241,8 +252,8 @@ class Worker(ModelBase, AioHttpClientSessionClassVarMixin):
         Delegates to SandboxFileSystem for actual file operations.
         """
         l.debug(f"Exporting {len(files)} file(s) from worker {self.container_name}")
-        self.touch()
-        return await self._get_sandbox_fs().export_files(files)
+        async with self._operation():
+            return await self._get_sandbox_fs().export_files(files)
 
     async def shell_exec(self, request: ShellExecRequest) -> ShellExecResponse:
         """
@@ -256,11 +267,9 @@ class Worker(ModelBase, AioHttpClientSessionClassVarMixin):
             f"Executing shell command on worker {self.container_name}: "
             f"cmd_len={len(request.command)}, cmd_hash={cmd_hash}"
         )
-        self.touch()
-
         envelope_timeout = aiohttp.ClientTimeout(total=request.timeout + 5.0)
         try:
-            async with self.http_session.post(
+            async with self._operation(), self.http_session.post(
                 f"{self.internal_url}/api/v1/shell/exec",
                 json=request.model_dump(),
                 timeout=envelope_timeout,
@@ -336,6 +345,8 @@ class WorkerPool:
     # State
     _docker: ClassVar[Docker | None] = None
     _workers: ClassVar[dict[str, Worker]] = {}
+    _pending_destruction: ClassVar[dict[str, Worker]] = {}
+    """Detached workers that still own their disk and capacity until Docker confirms deletion."""
     _user_to_worker_map: ClassVar[dict[UUID, str]] = {}
     _idle_worker_ids: ClassVar[set[str]] = set()
     _public_policy: ClassVar[dict[str, bool]] = {}
@@ -407,6 +418,7 @@ class WorkerPool:
 
         cls._docker = Docker()
         cls._workers = {}
+        cls._pending_destruction = {}
         cls._user_to_worker_map = {}
         cls._idle_worker_ids = set()
         cls._public_policy = cls._load_network_policy()
@@ -449,7 +461,7 @@ class WorkerPool:
             cls._shutdown_event.set()
 
         async with cls._state_lock:
-            all_workers = list(cls._workers.values())
+            all_workers = [*cls._workers.values(), *cls._pending_destruction.values()]
 
         destroy_tasks = [cls._destroy_worker(worker) for worker in all_workers]
         await asyncio.gather(*destroy_tasks, return_exceptions=True)
@@ -697,27 +709,19 @@ class WorkerPool:
             l.success(f"Worker {container_name} created, healthy and mounted.")
             return worker
 
-        except asyncio.CancelledError:
-            l.warning(f"Worker creation cancelled for {container_name}, cleaning up resources...")
-            if container:
-                try:
-                    await container.delete(force=True)
-                except Exception as ex:
-                    l.error(f"Rollback (container): {ex}")
-            await vdisk.destroy()  # Single source of truth for cleanup
-            cls._creation_semaphore.release()
-            raise
-
-        except Exception as e:
+        except (asyncio.CancelledError, Exception) as e:
+            if container is not None:
+                # Even a failed start can leave a container holding the disk.
+                await cls._destroy_worker(Worker(
+                    container_id=container.id, container_name=container_name,
+                    internal_url=f"http://{container_name}:8000", vdisk=vdisk,
+                ))
+            else:
+                await vdisk.destroy()
+                cls._creation_semaphore.release()
+            if isinstance(e, asyncio.CancelledError):
+                raise
             l.error(f"Failed to create worker {container_name} on attempt {retry_count + 1}: {e}")
-            if container:
-                try:
-                    await container.delete(force=True)
-                except Exception as ex:
-                    l.error(f"Rollback (container): {ex}")
-            await vdisk.destroy()  # Single source of truth for cleanup
-            cls._creation_semaphore.release()
-
             if retry_count < cls.MAX_CREATION_RETRIES:
                 l.warning(f"Retrying worker creation ({retry_count + 1}/{cls.MAX_CREATION_RETRIES})...")
                 await asyncio.sleep(cls.CREATION_RETRY_DELAY)
@@ -737,10 +741,33 @@ class WorkerPool:
                 raise RuntimeError("Failed to create worker after all retries") from e
 
     @classmethod
+    def _detach_worker_locked(cls, worker: Worker, user_uuid: UUID | None = None) -> None:
+        """Stop admission and retain cleanup ownership even if the request is cancelled."""
+        container_id = worker.container_id
+        user_uuid = user_uuid or worker.user_uuid
+        if user_uuid and cls._user_to_worker_map.get(user_uuid) == container_id:
+            cls._user_to_worker_map.pop(user_uuid)
+        cls._workers.pop(container_id, None)
+        cls._idle_worker_ids.discard(container_id)
+        cls._pending_destruction[container_id] = worker
+
+    @classmethod
     async def _destroy_worker(cls, worker: Worker) -> None:
-        """Destroys a worker and releases its semaphore slot."""
-        await worker.destroy(cls._docker)
-        cls._creation_semaphore.release()
+        """Retry detached and never-published workers until deletion is confirmed."""
+        cls._pending_destruction[worker.container_id] = worker
+        try:
+            if await worker.destroy(cls._docker):
+                cls._creation_semaphore.release()
+        except Exception as e:
+            l.error(f"Cleanup of {worker.container_name} failed; will retry on the next sweep: {e}")
+            return
+        cls._pending_destruction.pop(worker.container_id, None)
+
+    @classmethod
+    def _check_binding_available_locked(cls, user_uuid: UUID) -> None:
+        """Every path that yielded during provisioning must recheck before binding."""
+        if user_uuid in cls._user_to_worker_map:
+            raise WorkerProvisionError("Session changed during provisioning; retry later")
 
     @classmethod
     async def get_worker_for_user(cls, user_uuid: UUID) -> Worker | None:
@@ -771,11 +798,16 @@ class WorkerPool:
         try:
             worker = await cls._create_worker()
             async with cls._state_lock:
-                cls._workers[worker.container_id] = worker
+                cls._check_binding_available_locked(user_uuid)
                 worker.bind_to_user(user_uuid)
+                cls._workers[worker.container_id] = worker
                 cls._user_to_worker_map[user_uuid] = worker.container_id
             l.info(f"Assigned newly created worker {worker.container_name} to user {user_uuid}")
             return worker
+        except (asyncio.CancelledError, WorkerProvisionError):
+            if worker is not None:
+                await cls._destroy_worker(worker)
+            raise
         except Exception as e:
             l.error(f"Failed to create new worker for user request: {e}")
             if worker is not None:
@@ -857,9 +889,8 @@ class WorkerPool:
                     else:
                         # Policy/profile changed -> must release existing worker to enforce new policy
                         l.info(f"Session policy changed for user {user_uuid}, releasing previous worker {existing_worker.container_name}")
-                        cls._user_to_worker_map.pop(user_uuid, None)
-                        old_worker_to_destroy = cls._workers.pop(worker_id, None)
-                        cls._idle_worker_ids.discard(worker_id)
+                        cls._detach_worker_locked(existing_worker, user_uuid)
+                        old_worker_to_destroy = existing_worker
 
         if old_worker_to_destroy:
             await cls._destroy_worker(old_worker_to_destroy)
@@ -876,6 +907,7 @@ class WorkerPool:
             and not custom_env
         ):
             async with cls._state_lock:
+                cls._check_binding_available_locked(user_uuid)
                 if cls._idle_worker_ids:
                     worker_id = cls._idle_worker_ids.pop()
                     worker = cls._workers[worker_id]
@@ -910,8 +942,8 @@ class WorkerPool:
                 if network_mode == "public" and not cls._public_allowed(profile, owner):
                     # Revoked while this worker was being created: never let it commit.
                     raise PublicNetworkDeniedError(profile, owner)
+                cls._check_binding_available_locked(user_uuid)
                 worker.owner = owner
-                cls._workers[worker.container_id] = worker
                 worker.bind_to_user(
                     user_uuid,
                     profile=profile,
@@ -921,10 +953,11 @@ class WorkerPool:
                     target_callback_url=worker.target_callback_url,
                     custom_env=worker.custom_env,
                 )
+                cls._workers[worker.container_id] = worker
                 cls._user_to_worker_map[user_uuid] = worker.container_id
             l.info(f"Assigned newly provisioned worker {worker.container_name} (profile={profile}, net={network_mode}) to user {user_uuid}")
             return worker
-        except PublicNetworkDeniedError:
+        except (asyncio.CancelledError, PublicNetworkDeniedError, WorkerProvisionError):
             if worker is not None:
                 await cls._destroy_worker(worker)
             raise
@@ -994,12 +1027,9 @@ class WorkerPool:
                 cls._public_policy = previous
                 raise
             if not allowed:
-                for container_id, worker in list(cls._workers.items()):
+                for worker in list(cls._workers.values()):
                     if worker.profile == profile and worker.owner == owner and worker.network_mode == "public":
-                        cls._workers.pop(container_id, None)
-                        cls._idle_worker_ids.discard(container_id)
-                        if worker.user_uuid:
-                            cls._user_to_worker_map.pop(worker.user_uuid, None)
+                        cls._detach_worker_locked(worker)
                         victims.append(worker)
 
         for worker in victims:
@@ -1012,12 +1042,10 @@ class WorkerPool:
     @classmethod
     async def release_worker_by_user(cls, user_uuid: UUID) -> None:
         """Releases a user's worker session."""
-        worker_to_destroy = None
         async with cls._state_lock:
-            if user_uuid in cls._user_to_worker_map:
-                container_id = cls._user_to_worker_map.pop(user_uuid)
-                worker_to_destroy = cls._workers.pop(container_id, None)
-                cls._idle_worker_ids.discard(container_id)
+            worker_to_destroy = cls.get_worker_by_user(user_uuid)
+            if worker_to_destroy:
+                cls._detach_worker_locked(worker_to_destroy, user_uuid)
 
         if worker_to_destroy:
             l.info(f"Releasing worker {worker_to_destroy.container_name} from user {user_uuid}")
@@ -1032,18 +1060,11 @@ class WorkerPool:
         Releases a specific worker instance.
         Idempotent: if worker is already released or being destroyed, ignores.
         """
-        removed = False
         async with cls._state_lock:
-            if worker.container_id in cls._workers:
-                cls._workers.pop(worker.container_id, None)
-                removed = True
-                if worker.user_uuid:
-                    cls._user_to_worker_map.pop(worker.user_uuid, None)
-                cls._idle_worker_ids.discard(worker.container_id)
-
-        if not removed:
-            l.debug(f"Worker {worker.container_name} already removed from pool.")
-            return
+            if cls._workers.get(worker.container_id) is not worker:
+                l.debug(f"Worker {worker.container_name} already removed from pool.")
+                return
+            cls._detach_worker_locked(worker)
 
         l.info(f"Releasing worker {worker.container_name}")
         await cls._destroy_worker(worker)
@@ -1112,34 +1133,36 @@ class WorkerPool:
             return False
 
     @classmethod
+    async def _recycle_once(cls) -> None:
+        """Detach idle or dead workers and retry outstanding deletions."""
+        victims: list[Worker] = []
+        async with cls._state_lock:
+            for worker in cls._workers.values():
+                if worker._active_operations:
+                    continue
+                if worker.is_timed_out(cls.WORKER_IDLE_TIMEOUT):
+                    l.warning(f"Worker {worker.container_name} timed out.")
+                elif not await cls._is_container_alive(worker):
+                    l.warning(f"Worker {worker.container_name} container is dead. Scheduling cleanup.")
+                else:
+                    continue
+                victims.append(worker)
+
+            for worker in victims:
+                cls._detach_worker_locked(worker)
+            pending = list(cls._pending_destruction.values())
+
+        if pending:
+            await asyncio.gather(*(cls._destroy_worker(w) for w in pending))
+            cls._create_background_task(cls._replenish_idle_pool(), "replenish_idle_pool")
+
+    @classmethod
     async def recycle_timed_out_workers(cls) -> None:
         """Background task to destroy timed-out and dead workers."""
         while not (cls._shutdown_event and cls._shutdown_event.is_set()):
             await asyncio.sleep(cls.RECYCLING_INTERVAL)
             try:
-                workers_to_destroy: list[Worker] = []
-                async with cls._state_lock:
-                    for worker in list(cls._workers.values()):
-                        if worker.is_timed_out(cls.WORKER_IDLE_TIMEOUT):
-                            l.warning(f"Worker {worker.container_name} timed out.")
-                            workers_to_destroy.append(worker)
-                        elif not await cls._is_container_alive(worker):
-                            l.warning(f"Worker {worker.container_name} container is dead. Scheduling cleanup.")
-                            workers_to_destroy.append(worker)
-
-                    if not workers_to_destroy:
-                        continue
-
-                    for worker in workers_to_destroy:
-                        if worker.user_uuid:
-                            cls._user_to_worker_map.pop(worker.user_uuid, None)
-                        cls._workers.pop(worker.container_id, None)
-                        cls._idle_worker_ids.discard(worker.container_id)
-
-                if workers_to_destroy:
-                    destroy_tasks = [cls._destroy_worker(w) for w in workers_to_destroy]
-                    await asyncio.gather(*destroy_tasks, return_exceptions=True)
-                    cls._create_background_task(cls._replenish_idle_pool(), "replenish_idle_pool")
+                await cls._recycle_once()
 
             except asyncio.CancelledError:
                 l.info("Idle worker recycling task cancelled.")
