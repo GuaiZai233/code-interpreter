@@ -81,6 +81,7 @@ class Worker(ModelBase, AioHttpClientSessionClassVarMixin):
     # Constants
     HEALTH_CHECK_TIMEOUT: aiohttp.ClientTimeout = aiohttp.ClientTimeout(total=2.0)
     HEALTH_CHECK_INTERVAL: float = 0.5
+    DOCKER_DELETE_TIMEOUT: ClassVar[float] = 30.0
 
     container_id: Str128
     container_name: Str128
@@ -101,6 +102,7 @@ class Worker(ModelBase, AioHttpClientSessionClassVarMixin):
     last_active_timestamp: float = Field(default_factory=time.time)
     _destroyed: bool = PrivateAttr(default=False)
     _destroy_lock: asyncio.Lock = PrivateAttr(default_factory=asyncio.Lock)
+    _disk_cleanup: asyncio.Task[None] | None = PrivateAttr(default=None)
     _active_operations: int = PrivateAttr(default=0)
 
     model_config = {'arbitrary_types_allowed': True}
@@ -138,16 +140,20 @@ class Worker(ModelBase, AioHttpClientSessionClassVarMixin):
         async with self._destroy_lock:
             if self._destroyed:
                 return False
-            l.warning(f"Destroying worker: {self.container_name}")
-            try:
-                container = docker.containers.container(self.container_id)
-                await container.delete(force=True)
-            except DockerError as e:
-                if e.status != 404:
-                    raise
+            if self._disk_cleanup is None:
+                l.warning(f"Destroying worker: {self.container_name}")
+                try:
+                    container = docker.containers.container(self.container_id)
+                    async with asyncio.timeout(self.DOCKER_DELETE_TIMEOUT):
+                        await container.delete(force=True)
+                except DockerError as e:
+                    if e.status != 404:
+                        raise
 
-            # An unconfirmed deletion can leave a live container using this disk.
-            await self.vdisk.destroy()
+                # Only start disk cleanup after Docker confirms the container is gone.
+                # A cancelled waiter must not replay losetup -d on a reused device.
+                self._disk_cleanup = asyncio.create_task(self.vdisk.destroy(), name=f"cleanup_{self.container_name}")
+            await asyncio.shield(self._disk_cleanup)
             self._destroyed = True
             return True
 
@@ -759,7 +765,7 @@ class WorkerPool:
             if await worker.destroy(cls._docker):
                 cls._creation_semaphore.release()
         except Exception as e:
-            l.error(f"Cleanup of {worker.container_name} failed; will retry on the next sweep: {e}")
+            l.error(f"Cleanup of {worker.container_name} failed; will retry on the next sweep: {e!r}")
             return
         cls._pending_destruction.pop(worker.container_id, None)
 

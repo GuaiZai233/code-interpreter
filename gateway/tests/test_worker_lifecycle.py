@@ -220,6 +220,89 @@ async def test_cancelled_release_is_retried_and_concurrent_cleanup_releases_once
 
 
 @pytest.mark.asyncio
+async def test_cancelled_disk_waiter_never_detaches_a_reused_loop_device(pool, monkeypatch):
+    worker = add_worker("old")
+    device = "/dev/loop7"
+    worker.vdisk = VirtualDisk(
+        container_name=worker.container_name, vdisks_base_dir="/virtual_disks",
+        worker_mounts_dir="/worker_mounts", size_mb=1, loop_device=device,
+    )
+    owners = {device: worker.container_id}
+    detached = []
+    applied = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def detach(cmd, *, check):
+        # The kernel has freed the number, but the subprocess has not returned yet.
+        detached.append(owners.pop(cmd[-1]))
+        applied.set()
+        await finish.wait()
+        return b"", b""
+
+    run = AsyncMock(side_effect=detach)
+    monkeypatch.setattr("gateway.models.virtual_disk.run_cmd", run)
+    monkeypatch.setattr("gateway.models.virtual_disk.async_os.path.exists", AsyncMock(return_value=False))
+    releasing = asyncio.create_task(worker.release())
+    await asyncio.wait_for(applied.wait(), timeout=2)
+    owners[device] = add_worker("replacement").container_id
+    releasing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await releasing
+
+    retry_started = asyncio.Event()
+
+    async def retry():
+        retry_started.set()
+        await WorkerPool._destroy_worker(worker)
+
+    retrying = asyncio.create_task(retry())
+    await asyncio.wait_for(retry_started.wait(), timeout=2)
+    assert not retrying.done()
+    WorkerPool._creation_semaphore.release.assert_not_called()
+    finish.set()
+    await asyncio.wait_for(retrying, timeout=2)
+    await WorkerPool._recycle_once()
+    run.assert_awaited_once_with(["losetup", "-d", device], check=False)
+    assert detached == ["old"] and owners[device] == "replacement"
+    assert worker.loop_device is None and worker._destroyed
+    assert pool.destroyed == ["old"] and not WorkerPool._pending_destruction
+    WorkerPool._creation_semaphore.release.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_hung_delete_times_out_without_stalling_later_idle_sweeps(pool, monkeypatch):
+    # A zero test deadline fires at the first suspension, without a wall-clock sleep.
+    monkeypatch.setattr(Worker, "DOCKER_DELETE_TIMEOUT", 0.0)
+    stuck = add_worker("stuck")
+    other = add_worker("other")
+    delete = pool.docker.containers.container(stuck.container_id).delete
+
+    async def hang(**kwargs):
+        await asyncio.Event().wait()
+
+    delete.side_effect = hang
+    await asyncio.wait_for(stuck.release(), timeout=2)
+    assert WorkerPool.get_worker_by_user(stuck.user_uuid) is None
+    assert WorkerPool._pending_destruction == {"stuck": stuck}
+    WorkerPool._creation_semaphore.release.assert_not_called()
+    await asyncio.wait_for(WorkerPool._recycle_once(), timeout=2)
+    assert not pool.destroyed
+    pool.now += 11
+    await asyncio.wait_for(WorkerPool._recycle_once(), timeout=2)
+    assert delete.await_count == 3 and not stuck._destroyed
+    assert WorkerPool._pending_destruction == {"stuck": stuck}
+    stuck.vdisk.destroy.assert_not_awaited()
+    assert other._destroyed and pool.destroyed == ["other"]
+    WorkerPool._creation_semaphore.release.assert_called_once()
+
+    delete.side_effect = DockerError(404, "gone")
+    await WorkerPool._recycle_once()
+    assert stuck._destroyed and not WorkerPool._pending_destruction
+    stuck.vdisk.destroy.assert_awaited_once()
+    assert WorkerPool._creation_semaphore.release.call_count == 2
+
+
+@pytest.mark.asyncio
 async def test_replacement_cleanup_retry_preserves_the_new_session(pool, monkeypatch):
     await WorkerPool.set_public_network_policy("minimal", OWNER, True)
     old = add_worker("previous")
