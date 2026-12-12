@@ -34,6 +34,7 @@ def pool(monkeypatch, tmp_path):
     monkeypatch.setattr(WorkerPool, "NETWORK_POLICY_FILE", str(policy_file))
     monkeypatch.setattr(WorkerPool, "_state_lock", asyncio.Lock())
     monkeypatch.setattr(WorkerPool, "_workers", {})
+    monkeypatch.setattr(WorkerPool, "_pending_destruction", {})
     monkeypatch.setattr(WorkerPool, "_user_to_worker_map", {})
     monkeypatch.setattr(WorkerPool, "_idle_worker_ids", set())
     monkeypatch.setattr(WorkerPool, "_public_policy", {})

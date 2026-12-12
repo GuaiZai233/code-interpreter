@@ -225,6 +225,7 @@ async def test_worker_full_policy_reconfiguration():
 
     with patch.object(WorkerPool, "_state_lock", asyncio.Lock()), \
          patch.object(WorkerPool, "_workers", {worker1.container_id: worker1}), \
+         patch.object(WorkerPool, "_pending_destruction", {}), \
          patch.object(WorkerPool, "_user_to_worker_map", {user_id: worker1.container_id}), \
          patch.object(WorkerPool, "_destroy_worker", new=AsyncMock()) as mock_destroy, \
          patch.object(WorkerPool, "_create_worker", new=AsyncMock(return_value=worker2)) as mock_create:
